@@ -98,7 +98,15 @@ Three things live in this repo:
    Consumers: `escucha/dictar.py` (terminal
    dictation) and `~/Documents/compras/llamadas/escucha.py` (call copiloto: coach +
    folio extraction). Any new local voice capture MUST consume `escucha/motor.py` —
-   do not write a new recorder. Transcribing an ALREADY-RECORDED audio/video file
+   do not write a new recorder. **Diarizing ("quién dijo qué") an already-recorded file is ONE
+   command: `diarizar <archivo>`** (`escucha/archivo.py:diarizar_archivo`, `.md` with `[mm:ss] Voz N:`
+   turns). It HEARS the audio: gateway `POST /v1/diarize-audio` → `gpt-4o-transcribe-diarize` on
+   `susurro-openai-eastus2` (GlobalStandard; the model does not exist in northcentralus), 600 s pieces
+   (model cap 1500 s, Container Apps ingress 240 s), each voice's first 3-10 s clip sent as
+   `known_speaker_references` so «Voz 1» stays the same person across pieces. Never a local model, never
+   `/v1/diarize` for recorded audio: that route is an LLM reading TEXT and gave 6 turns for a 30-min
+   consult, dropping 27 % of it (2026-12-04). Health audio goes here too: the gateway is Bernard's own.
+   Transcribing an ALREADY-RECORDED audio/video file
    goes through `escucha/archivo.py` (`transcribir_archivo()` / global `transcribir`
    CLI): ffmpeg re-encodes + splits at silences under Azure's 25 MB cap, posts each
    piece to the gateway's Azure-compat route (verbose_json, optional word timestamps),

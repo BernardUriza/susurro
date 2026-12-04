@@ -38,6 +38,10 @@ jobs:
           node-version: '20'
 
       - name: Build web
+        env:
+          # onnxruntime-node's postinstall fetches a CUDA build that GitHub now 404s (2026-12-04);
+          # the web bundle never uses the CUDA EP.
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
         run: |
           npm install --no-audit --no-fund
           npm run build

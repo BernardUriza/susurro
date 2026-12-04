@@ -16,6 +16,7 @@ dependencies = [
 [project.scripts]
 dictar = "escucha.dictar:main"
 transcribir = "escucha.archivo:main"
+diarizar = "escucha.archivo:main_diarizar"
 
 [tool.setuptools]
 packages = ["escucha"]

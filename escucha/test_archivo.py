@@ -1,3 +1,5 @@
+import io
+import json
 """Prueba de los cortes de `archivo.py` (sin red ni ffmpeg).
 
 Whisper de Azure acepta ≤25 MB por request, así que un archivo largo se parte.
@@ -34,6 +36,14 @@ class TestPuntosDeCorte(unittest.TestCase):
         cortes = puntos_de_corte(7200, [i * 37.0 for i in range(200)], trozo=600, ventana=60)
         bordes = [0.0, *cortes, 7200]
         self.assertTrue(all(b - a <= 600 for a, b in zip(bordes, bordes[1:])))
+
+
+    def test_una_cola_de_centesimas_no_es_trozo(self):
+        """ley-aguas, 4-dic-2026: un sub-trozo de 30.05 s se partía en 30 + 0.05 s y Whisper
+        respondía «Audio file is too short»; la conferencia de 2 h entera tronaba."""
+        self.assertEqual(puntos_de_corte(30.05, [], trozo=30, ventana=7.5), [])
+        self.assertEqual(puntos_de_corte(600.4, [], trozo=600, ventana=60), [])
+        self.assertEqual(puntos_de_corte(1201.5, [], trozo=600, ventana=60), [600, 1200])
 
 
 class TestCodigoIdioma(unittest.TestCase):
@@ -157,11 +167,87 @@ class TestTranscribirArchivo(unittest.TestCase):
         self.assertEqual(nota[0]["start"], 180.0)
         self.assertEqual([x["start"] for x in r["segments"]], sorted(x["start"] for x in r["segments"]))
 
+    def test_frontera_whisper_vs_ffprobe_no_recursa_sin_fin(self):
+        """Whisper dice 31.03 s (se parte a 30) y ffprobe 30.98 s (no se parte): `partir`
+        devuelve el mismo trozo entero. Antes eso recursaba con un POST por vuelta."""
+        llamadas = []
+
+        def partir(path, destino, trozo=archivo.TROZO_SEG):
+            return [(destino / "trozo-000.mp3", 0.0)]  # ffprobe: no hay corte
+
+        def trozo(path, *a, **k):
+            llamadas.append(path.name)
+            return self.amara(31.03)
+
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as f, \
+                mock.patch.object(archivo, "partir", partir), \
+                mock.patch.object(archivo, "transcribir_trozo", trozo), \
+                mock.patch.object(archivo, "intervalos_silencio", lambda p: []):
+            r = archivo.transcribir_archivo(f.name, "es", token="x", avisar=lambda m: None)
+        self.assertEqual(len(llamadas), 1)
+        self.assertEqual(r["huecos"], [{"start": 0.0, "end": 31.03, "motivo": "sólo alucinación"}])
+
+    def test_se_parte_es_la_misma_regla_en_ambos_lados(self):
+        self.assertFalse(archivo.se_parte(31.0, 30))
+        self.assertTrue(archivo.se_parte(31.01, 30))
+        self.assertEqual(puntos_de_corte(31.01, [], trozo=30, ventana=7.5), [30])
+
     def test_trozo_sano_no_se_repite(self):
         r, avisos = self.correr({"trozo-000.mp3": self.habla(600), "trozo-001.mp3": self.habla(600)})
         self.assertEqual(r["huecos"], [])
         self.assertEqual(len(r["segments"]), 60)
         self.assertFalse(any("lo repito" in a for a in avisos))
+
+
+
+class TestDiarizar(unittest.TestCase):
+    """Diarización acústica por trozos: la voz del trozo 1 viaja de referencia al 2."""
+
+    def correr(self, respuestas, silencios=()):
+        pedidos, avisos = [], []
+
+        def partir(path, destino, trozo=archivo.TROZO_SEG):
+            return [(destino / f"trozo-00{k}.mp3", 600.0 * k) for k in range(len(respuestas))]
+
+        def pedir(trozo, token, language, refs, gateway, avisar):
+            pedidos.append(sorted(refs))
+            return respuestas[int(trozo.stem[-1])]
+
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as f, \
+                mock.patch.object(archivo, "partir", partir), \
+                mock.patch.object(archivo, "_pedir_diarize_audio", pedir), \
+                mock.patch.object(archivo, "intervalos_silencio", lambda p: list(silencios)), \
+                mock.patch.object(archivo, "_clip_data_url", lambda t, a, d, tmp: f"ref@{a}+{d}"):
+            r = archivo.diarizar_archivo(f.name, "es", token="x", avisar=avisos.append)
+        return r, pedidos, avisos
+
+    @staticmethod
+    def seg(quien, a, b, texto):
+        return {"speaker": quien, "start": a, "end": b, "text": texto}
+
+    def test_referencias_y_turnos(self):
+        r, pedidos, _ = self.correr([
+            {"duration": 20.0, "segments": [self.seg("A", 1, 6, "¿Qué le duele?"), self.seg("B", 7, 8, "El"),
+                                            self.seg("B", 8, 12, "estómago.")]},
+            {"duration": 30.0, "segments": [self.seg("Voz 1", 2, 4, "Ok.")]}])
+        self.assertEqual(pedidos, [[], ["Voz 1", "Voz 2"]])
+        self.assertEqual([(t["start"], t["speaker"], t["text"]) for t in r["turnos"]],
+                         [(1.0, "Voz 1", "¿Qué le duele?"), (7.0, "Voz 2", "El estómago."), (602.0, "Voz 1", "Ok.")])
+        self.assertIn("**[10:02] Voz 1:** Ok.", archivo.a_md(r))
+
+    def test_etiqueta_automatica_en_trozo_2_es_voz_nueva_no_se_pega(self):
+        """Azure no reconoce a la doctora en el trozo 2 y le pone «A»: NO es «Voz 1»."""
+        r, _, avisos = self.correr([
+            {"duration": 20.0, "segments": [self.seg("A", 1, 6, "yo"), self.seg("B", 7, 12, "doctora")]},
+            {"duration": 20.0, "segments": [self.seg("Voz 1", 1, 2, "yo otra vez"), self.seg("A", 3, 9, "¿quién?")]}])
+        self.assertEqual([x["speaker"] for x in r["segments"]], ["Voz 1", "Voz 2", "Voz 1", "Voz 3"])
+        self.assertTrue(any("no coincide" in a for a in avisos))
+
+    def test_tramo_con_sonido_sin_transcribir_es_hueco(self):
+        r, _, avisos = self.correr([{"duration": 600.0, "segments": [
+            self.seg("A", 0, 100, "habla"), self.seg("A", 400, 600, "habla")]}])
+        self.assertEqual(r["huecos"], [{"start": 100.0, "end": 400.0, "motivo": "audio con sonido sin transcribir"}])
+        self.assertTrue(any("1:40–6:40" in a for a in avisos))
 
 
 if __name__ == "__main__":

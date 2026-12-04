@@ -44,6 +44,15 @@ ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
 # deployments/api-version: insult-openai (the old Azure upstream) was deleted 2026-10-16.
 DIARIZE_ENDPOINT = os.getenv("DIARIZE_OPENAI_ENDPOINT", "https://gate.bernarduriza.com/openai/v1").rstrip("/")
 DIARIZE_KEY = os.getenv("DIARIZE_OPENAI_KEY", "")
+# ACOUSTIC diarization: gpt-4o-transcribe-diarize on its own Azure resource (susurro-openai-eastus2,
+# GlobalStandard; the model does not exist in northcentralus). Hears the voices instead of guessing
+# from text: the text route gave 6 turns for a 30-min consult and dropped 27 % of it (2026-12-04).
+# Model limit: 1500 s of audio per request; ~185 s of work for 893 s of audio, so callers send
+# <= 600 s pieces to stay under the Container Apps 240 s ingress timeout.
+DIARIZE_AUDIO_ENDPOINT = os.getenv("DIARIZE_AUDIO_ENDPOINT", "").rstrip("/")
+DIARIZE_AUDIO_KEY = os.getenv("DIARIZE_AUDIO_KEY", "")
+DIARIZE_AUDIO_DEPLOYMENT = os.getenv("DIARIZE_AUDIO_DEPLOYMENT", "transcribe-diarize")
+DIARIZE_AUDIO_API_VERSION = os.getenv("DIARIZE_AUDIO_API_VERSION", "2025-04-01-preview")
 DIARIZE_MODEL = os.getenv("DIARIZE_MODEL", "gpt-5.4-mini")
 DIARIZE_WINDOW_CHARS = int(os.getenv("DIARIZE_WINDOW_CHARS", "6000"))
 
@@ -352,6 +361,7 @@ async def health() -> JSONResponse:
             "deepgram": bool(DEEPGRAM_API_KEY),
             "claude": bool(ANTHROPIC_API_KEY),
             "diarize": bool(DIARIZE_ENDPOINT and DIARIZE_KEY),
+            "diarize_audio": bool(DIARIZE_AUDIO_ENDPOINT and DIARIZE_AUDIO_KEY),
             "note": "liveness only; GET /ready proves the real Azure voice serving contract",
         }
     )
@@ -447,6 +457,13 @@ async def discovery(request: Request) -> JSONResponse:
                     "note": "LLM speaker diarization over a transcript (text-based, not acoustic). Windows long transcripts automatically. Pair with /v1/stt for audio.",
                     "curl": f'curl -X POST {base}/v1/diarize -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d \'{{"transcript":"...","num_speakers":2}}\'',
                     "powershell": _powershell_example(f"{base}/v1/diarize", body={"transcript": "...", "num_speakers": 2}),
+                },
+                "diarize_audio": {
+                    "method": "POST",
+                    "url": f"{base}/v1/diarize-audio",
+                    "body": "multipart: file (<=600 s), language?, known_speaker_names[] + known_speaker_references[] (data:audio/wav;base64 clips of 2-10 s) to keep the same labels across pieces",
+                    "returns": {"segments": [{"speaker": "A", "start": 0.0, "end": 2.1, "text": "..."}], "duration": "float"},
+                    "note": "ACOUSTIC diarization (gpt-4o-transcribe-diarize): hears who speaks. Prefer it over /v1/diarize for recorded audio; the CLI is `diarizar`.",
                 },
             },
             "azure_openai_compatible": {
@@ -590,14 +607,31 @@ async def _diarize_window(client: httpx.AsyncClient, system_prompt: str, window:
             ],
             "temperature": 0.1,
             # gpt-5.x wants "max_completion_tokens"; "max_tokens" is a 400 (measured against the gate 2026-10-27)
-            "max_completion_tokens": 4000,
+            # The reply echoes the window's text verbatim inside JSON, and gpt-5.x spends part of
+            # this budget reasoning: 4000 truncated a 6000-char window mid-JSON → json.loads raised
+            # → bare 500 (measured 2026-12-04 on a 15k-char consult). Headroom + split below.
+            "max_completion_tokens": 16000,
             "response_format": {"type": "json_object"},
         },
     )
     if resp.status_code != 200:
         raise HTTPException(status_code=502, detail=f"Diarize LLM {resp.status_code}: {resp.text}")
-    content = resp.json()["choices"][0]["message"]["content"]
-    parsed = json.loads(content)
+    choice = resp.json()["choices"][0]
+    try:
+        if choice.get("finish_reason") == "length":
+            raise ValueError("truncated")
+        parsed = json.loads(choice["message"]["content"] or "")
+    except ValueError:
+        # Truncated or malformed: halve the window and diarize each half (same roster), rather
+        # than losing the whole request. A window too small to halve is a real upstream failure.
+        if len(window) < 400:
+            raise HTTPException(status_code=502, detail=f"Diarize LLM returned unusable JSON (finish_reason={choice.get('finish_reason')})")
+        halves = _window_transcript(window, len(window) // 2 + 1)
+        logger.warning("diarize.split chars=%d finish=%s halves=%d", len(window), choice.get("finish_reason"), len(halves))
+        out: list[dict] = []
+        for half in halves:
+            out += await _diarize_window(client, system_prompt, half, roster, num_speakers)
+        return out
     return [s for s in parsed.get("segments", []) if s.get("text")]
 
 
@@ -624,6 +658,40 @@ async def diarize(request: Request, key: dict = Depends(require_susurro_key)) ->
                 segments.append({"speaker": speaker, "text": seg["text"]})
     record_usage(key["RowKey"], "diarize", len(transcript), REFINE_USD_PER_REQUEST)
     return JSONResponse({"success": True, "segments": segments, "speakers": roster, "num_speakers": len(roster), "engine": f"aire-{DIARIZE_MODEL}"})
+
+
+@app.post("/v1/diarize-audio")
+async def diarize_audio(request: Request, key: dict = Depends(require_susurro_key)) -> JSONResponse:
+    if not (DIARIZE_AUDIO_ENDPOINT and DIARIZE_AUDIO_KEY):
+        raise HTTPException(status_code=500, detail="Acoustic diarization not configured")
+    form = await request.form()
+    upload = form.get("file")
+    if upload is None or isinstance(upload, str):
+        raise HTTPException(status_code=400, detail="Missing 'file' part")
+    audio = await upload.read()
+    data: dict[str, Any] = {"model": "gpt-4o-transcribe-diarize", "response_format": "diarized_json",
+                            "chunking_strategy": "auto"}
+    if isinstance(form.get("language"), str) and form["language"]:
+        data["language"] = form["language"]
+    names = [v for v in form.getlist("known_speaker_names[]") if isinstance(v, str)]
+    refs = [v for v in form.getlist("known_speaker_references[]") if isinstance(v, str)]
+    if names and len(names) == len(refs):
+        data["known_speaker_names[]"] = names
+        data["known_speaker_references[]"] = refs
+    url = (f"{DIARIZE_AUDIO_ENDPOINT}/openai/deployments/{DIARIZE_AUDIO_DEPLOYMENT}"
+           f"/audio/transcriptions?api-version={DIARIZE_AUDIO_API_VERSION}")
+    files = {"file": (upload.filename or "audio.mp3", audio, upload.content_type or "application/octet-stream")}
+    logger.info("diarize_audio.start bytes=%d known=%d key=%s", len(audio), len(names), key.get("name"))
+    async with httpx.AsyncClient(timeout=235) as client:
+        resp = await azure_post(client, url, "diarize_audio", headers={"api-key": DIARIZE_AUDIO_KEY}, files=files, data=data)
+    if resp.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"Azure diarize {resp.status_code}: {resp.text[:500]}")
+    r = resp.json()
+    segments = [{"speaker": x.get("speaker"), "start": x.get("start"), "end": x.get("end"), "text": (x.get("text") or "").strip()}
+                for x in r.get("segments") or [] if (x.get("text") or "").strip()]
+    record_usage(key["RowKey"], "diarize_audio", len(audio), REFINE_USD_PER_REQUEST)
+    return JSONResponse({"success": True, "segments": segments, "duration": r.get("duration"),
+                         "text": r.get("text", ""), "engine": "azure-gpt-4o-transcribe-diarize"})
 
 
 def require_susurro_key_compat(

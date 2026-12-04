@@ -22,6 +22,10 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger("susurro.gateway")
+# The Azure SDK's http_logging_policy dumps every metering write (request + all headers) at
+# INFO: 2/3 of the console stream (measured 2026-12-04: 203 of 302 lines), which pushed the
+# gateway's own diarize/stt lines out of the ~300-line `az containerapp logs` window in minutes.
+logging.getLogger("azure").setLevel(logging.WARNING)
 
 AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "").rstrip("/")
 AZURE_OPENAI_KEY = os.getenv("AZURE_OPENAI_KEY", "")

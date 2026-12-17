@@ -1,7 +1,7 @@
 // Live captions de Google Meet leidos del DOM por CDP (Chrome de debug, 9222), sin npm: node escucha/meet_captions.mjs [--out f] [--port 9222] [--detectar] [--una-vez]
 // Env MEET_POLL_MS 250, MEET_STABLE_MS 1200, MEET_Q_MS 350, MEET_MAX_CHARS 220, MEET_NAMES bernard; salida `CACHO n [HH:MM ET · Quien]: texto`.
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // Page-side code: no backslashes anywhere (a template literal ate "\s" once and every "s" vanished).
@@ -228,19 +228,39 @@ async function main() {
   const tracker = new Tracker({ stableMs: Number(process.env.MEET_STABLE_MS || 1200), questionMs: Number(process.env.MEET_Q_MS || 350), maxChars: Number(process.env.MEET_MAX_CHARS || 220), nombres });
   const pres = new Presencia();
   mkdirSync(dirname(OUT), { recursive: true });
+  // Own PID on disk so STOP kills exactly this reader (meet_parar.mjs), never by process name.
+  const PIDF = join(dirname(OUT), "lector.pid");
+  try { writeFileSync(PIDF, String(process.pid)); } catch { /* sin pid file el STOP sigue por TaskStop */ }
+  process.on("exit", () => { try { rmSync(PIDF); } catch { /* ya no existe */ } });
   const escribir = (l, consola = true) => { if (consola) console.log(l); try { appendFileSync(OUT, l + "\n"); } catch { /* el stdout sigue */ } };
   let ts = [];
   try { ts = await pestanas(); } catch { console.log(`MURIO: el ${PORT} no contesta`); return 2; }
   const t = ts.find((x) => RE_REUNION.test(x.url)) || ts[0];
   if (!t) { console.log(`MURIO: no hay pestaña de Meet en el ${PORT}`); return 2; }
-  const cdp = new Cdp(t.webSocketDebuggerUrl);
+  let cdp = new Cdp(t.webSocketDebuggerUrl);
   await cdp.abrir();
   console.log(`Captions de Meet (CDP ${PORT}): leyendo el DOM · poll ${POLL} ms · salida ${OUT}`);
-  let n = 0, avisado = false, tecla = false, intentoOn = 0, sinRegion = null;
+  let n = 0, avisado = false, tecla = false, intentoOn = 0, sinRegion = null, sinCdp = null;
   for (;;) {
     const snap = cdp.cerrado ? null : await cdp.evaluar(PAGE_EXPR);
     const now = Date.now();
-    if (!snap) { escribir("FIN: se cerró la pestaña de Meet"); return 0; }
+    if (!snap) {
+      // A dropped socket or a 5 s evaluate timeout is not the end of the call: only a tab gone from /json/list is.
+      const vivas = await pestanas().catch(() => null);
+      if (vivas === null) {
+        sinCdp ??= now;
+        if (now - sinCdp > 20000) { escribir(`MURIO: el ${PORT} no contesta hace 20 s`); return 2; }
+      } else if (!vivas.some((x) => x.id === t.id)) { escribir("FIN: se cerró la pestaña de Meet"); return 0; }
+      else {
+        sinCdp = null;
+        cdp.cerrar();
+        const nuevo = new Cdp(t.webSocketDebuggerUrl);
+        try { await nuevo.abrir(); cdp = nuevo; escribir("↻ reconecté con la pestaña de Meet (sin perder ni repetir frases)"); } catch { /* reintenta en el siguiente ciclo */ }
+      }
+      await esperar(POLL);
+      continue;
+    }
+    sinCdp = null;
     if (pres.step(snap, now) === "FIN") { escribir("FIN: la llamada terminó o saliste de la reunión"); cdp.cerrar(); return 0; }
     if (snap.blocks === null && snap.leave) {
       sinRegion ??= now;
